@@ -108,6 +108,7 @@ typedef struct gicv2m_state {
 	kmutex_t		v2m_dev_lock;		/* protects v2m_devs */
 	gicv2m_parent_ops_t	*v2m_ops;		/* parent GIC ops */
 	void			*v2m_ops_ctx;		/* parent GIC ctx */
+	gic_msi_reservation_t v2m_reservation;
 } gicv2m_state_t;
 
 static void *gicv2m_soft_state;
@@ -744,11 +745,11 @@ gicv2m_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	 * SPIs are INTIDs 32-1019 (GIC_INTID_SPI_MIN to GIC_INTID_SPI_MAX).
 	 */
 	if (sc->v2m_spi_base < GIC_INTID_SPI_MIN ||
-	    (sc->v2m_spi_base + sc->v2m_spi_count - 1) > GIC_INTID_SPI_MAX) {
+	    (uint64_t)sc->v2m_spi_base + sc->v2m_spi_count >
+	    (uint64_t)GIC_INTID_SPI_MAX + 1) {
 		dev_err(dip, CE_WARN,
-		    "v2m SPI range [%u-%u] outside valid SPI range [%u-%u]",
-		    sc->v2m_spi_base,
-		    sc->v2m_spi_base + sc->v2m_spi_count - 1,
+		    "v2m SPI range base %u count %u outside valid SPI range "
+		    "[%u-%u]", sc->v2m_spi_base, sc->v2m_spi_count,
 		    GIC_INTID_SPI_MIN, GIC_INTID_SPI_MAX);
 		goto fail_regs;
 	}
@@ -795,6 +796,34 @@ gicv2m_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	    (void *)(uintptr_t)sc->v2m_spi_base,
 	    sc->v2m_spi_count, 1 /* quantum */,
 	    NULL, NULL, NULL, 0, VM_SLEEP);
+	if (sc->v2m_spi_arena == NULL) {
+		dev_err(dip, CE_WARN, "failed to create vmem SPI arena");
+		goto fail_regs;
+	}
+
+	dev_err(dip, CE_CONT, "?GICv2m: %u MSI SPIs [%u-%u], "
+	    "doorbell PA 0x%" PRIx64 "\n", sc->v2m_spi_count,
+	    sc->v2m_spi_base,
+	    sc->v2m_spi_base + sc->v2m_spi_count - 1,
+	    sc->v2m_doorbell_pa);
+
+	/*
+	 * Reserve this controller's architected INTID interval with the
+	 * parent.  The checked operation fails on overlap or invalid bounds.
+	 */
+	{
+		gic_msi_range_t range = {
+			.gmr_base = sc->v2m_spi_base,
+			.gmr_count = sc->v2m_spi_count
+		};
+		if (sc->v2m_ops->gpo_reserve_msi_ranges(sc->v2m_ops_ctx,
+		    &range, 1, &sc->v2m_reservation) != DDI_SUCCESS) {
+			dev_err(dip, CE_WARN,
+			    "failed to reserve MSI INTID range %u+%u",
+			    sc->v2m_spi_base, sc->v2m_spi_count);
+			goto fail_arena;
+		}
+	}
 
 	/*
 	 * Create an IRM pool for this v2m frame's SPI range.
@@ -810,23 +839,11 @@ gicv2m_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		sc->v2m_irm_pool = NULL;
 	}
 
-	dev_err(dip, CE_CONT, "?GICv2m: %u MSI SPIs [%u-%u], "
-	    "doorbell PA 0x%" PRIx64 "\n", sc->v2m_spi_count,
-	    sc->v2m_spi_base,
-	    sc->v2m_spi_base + sc->v2m_spi_count - 1,
-	    sc->v2m_doorbell_pa);
-
-	/*
-	 * Register our SPI range with the parent GICv2 so it rejects
-	 * direct GETTARGET/SETTARGET for our INTIDs -- only we can
-	 * issue targeting operations for our SPIs.
-	 */
-	sc->v2m_ops->gpo_register_msi_range(sc->v2m_ops_ctx,
-	    sc->v2m_spi_base, sc->v2m_spi_count);
-
 	ddi_report_dev(dip);
 	return (DDI_SUCCESS);
 
+fail_arena:
+	vmem_destroy(sc->v2m_spi_arena);
 fail_regs:
 	ddi_regs_map_free(&sc->v2m_regh);
 fail_devs:
