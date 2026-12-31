@@ -91,6 +91,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/int_limits.h>
 #include <sys/stddef.h>
 #include <sys/syspic.h>
 #include <sys/syspic_impl.h>
@@ -159,14 +160,24 @@ typedef struct {
 } gicv3_redistributor_t;
 
 /*
- * MSI SPI range - registered by SPI-backed child MSI controllers (v2m)
- * so the parent can reject direct GETTARGET/SETTARGET for those INTIDs.
+ * MSI INTID reservations.  Tokens are the address of a parent-owned
+ * record.  All intervals are half-open and published as one batch while
+ * holding gc_msi_lock.
  */
 typedef struct gicv3_msi_range {
 	list_node_t	mr_node;
-	uint32_t	mr_base;	/* first SPI in range */
-	uint32_t	mr_count;	/* number of SPIs */
+	uint32_t	mr_base;
+	uint32_t	mr_count;
+	struct gicv3_msi_reservation *mr_owner;
 } gicv3_msi_range_t;
+
+typedef struct gicv3_msi_reservation {
+	list_node_t	mres_node;
+	gic_msi_range_t *mres_ranges;
+	size_t		mres_nranges;
+	list_t		mres_nodes;
+} gicv3_msi_reservation_t;
+
 
 /*
  * Per-device MBI state, tracking the SPI allocation for a PCI device
@@ -250,6 +261,7 @@ typedef struct gicv3_conf {
 	 */
 	kmutex_t		gc_msi_lock;
 	list_t			gc_msi_ranges;
+	list_t			gc_msi_reservations;
 
 	/*
 	 * Message Based Interrupts (MBI).
@@ -264,11 +276,16 @@ typedef struct gicv3_conf {
 	vmem_t			*gc_mbi_spi_arena;
 	uint32_t		gc_mbi_total_spis;
 	ddi_irm_pool_t		*gc_mbi_irm_pool;
+	gic_msi_reservation_t gc_mbi_reservation;
 	kmutex_t		gc_mbi_dev_lock;
 	list_t			gc_mbi_devs;
 } gicv3_conf_t;
 
 #define	TO_CONF(__c)		((gicv3_conf_t *)(__c))
+
+static int gicv3_reserve_msi_ranges(void *,
+    const gic_msi_range_t *, size_t, gic_msi_reservation_t *);
+static int gicv3_release_msi_ranges(void *, gic_msi_reservation_t);
 
 static void			*gicv3_soft_state;
 
@@ -783,53 +800,33 @@ gicv3_mbi_init(dev_info_t *dip, gicv3_conf_t *gc)
 	}
 
 	npairs = nranges / 2;
-	max_spi = gc->gc_maxsources;
+	/* gc_maxsources is exclusive; INTIDs 1020-1023 are not SPIs. */
+	max_spi = MIN(gc->gc_maxsources, GIC_INTID_SPI_MAX + 1);
 
 	/*
 	 * Validate each (base, count) pair:
 	 * - Values are absolute INTIDs, not SPI-relative
 	 * - base must be >= GIC_INTID_SPI_MIN (32)
 	 * - count must be > 0
-	 * - base + count - 1 must be <= max_spi
-	 * - No integer overflow
+	 * - the exclusive endpoint (base + count) must be <= max_spi
+	 * - INTIDs reserved by the architecture are excluded
+	 * - endpoint and total-count arithmetic must not overflow
 	 */
 	for (uint_t i = 0; i < npairs; i++) {
-		uint32_t base = (uint32_t)mbi_ranges[i * 2];
-		uint32_t count = (uint32_t)mbi_ranges[i * 2 + 1];
+		uint64_t base = (uint32_t)mbi_ranges[i * 2];
+		uint64_t count = (uint32_t)mbi_ranges[i * 2 + 1];
+		uint64_t end = base + count;
 
-		if (count == 0) {
+		if (count == 0 || base < GIC_INTID_SPI_MIN ||
+		    end > (uint64_t)max_spi ||
+		    end > (uint64_t)UINT32_MAX + 1 ||
+		    total_spis > UINT32_MAX - count) {
 			dev_err(dip, CE_WARN,
-			    "MBI: mbi-ranges pair %u has zero count", i);
+			    "MBI: invalid mbi-ranges pair %u", i);
 			ddi_prop_free(mbi_ranges);
 			return (B_FALSE);
 		}
-
-		if (base < GIC_INTID_SPI_MIN) {
-			dev_err(dip, CE_WARN,
-			    "MBI: mbi-ranges pair %u base %u below SPI "
-			    "minimum %u", i, base, GIC_INTID_SPI_MIN);
-			ddi_prop_free(mbi_ranges);
-			return (B_FALSE);
-		}
-
-		if (base + count - 1 > max_spi) {
-			dev_err(dip, CE_WARN,
-			    "MBI: mbi-ranges pair %u [%u-%u] exceeds "
-			    "max SPI %u", i, base, base + count - 1,
-			    max_spi);
-			ddi_prop_free(mbi_ranges);
-			return (B_FALSE);
-		}
-
-		/* Check overflow */
-		if (base + count < base) {
-			dev_err(dip, CE_WARN,
-			    "MBI: mbi-ranges pair %u overflows", i);
-			ddi_prop_free(mbi_ranges);
-			return (B_FALSE);
-		}
-
-		total_spis += count;
+		total_spis += (uint32_t)count;
 	}
 
 	/*
@@ -837,19 +834,19 @@ gicv3_mbi_init(dev_info_t *dip, gicv3_conf_t *gc)
 	 * but mbi-ranges is typically 1-2 pairs, so O(n^2) is fine.
 	 */
 	for (uint_t i = 0; i < npairs; i++) {
-		uint32_t a_base = (uint32_t)mbi_ranges[i * 2];
-		uint32_t a_end = a_base + (uint32_t)mbi_ranges[i * 2 + 1] - 1;
+		uint64_t a_base = (uint32_t)mbi_ranges[i * 2];
+		uint64_t a_end = a_base +
+		    (uint32_t)mbi_ranges[i * 2 + 1];
 
 		for (uint_t j = i + 1; j < npairs; j++) {
-			uint32_t b_base = (uint32_t)mbi_ranges[j * 2];
-			uint32_t b_end = b_base +
-			    (uint32_t)mbi_ranges[j * 2 + 1] - 1;
+			uint64_t b_base = (uint32_t)mbi_ranges[j * 2];
+			uint64_t b_end = b_base +
+			    (uint32_t)mbi_ranges[j * 2 + 1];
 
-			if (a_base <= b_end && b_base <= a_end) {
+			if (a_base < b_end && b_base < a_end) {
 				dev_err(dip, CE_WARN,
-				    "MBI: mbi-ranges pairs %u [%u-%u] "
-				    "and %u [%u-%u] overlap",
-				    i, a_base, a_end, j, b_base, b_end);
+				    "MBI: mbi-ranges pairs %u and %u overlap",
+				    i, j);
 				ddi_prop_free(mbi_ranges);
 				return (B_FALSE);
 			}
@@ -921,53 +918,62 @@ gicv3_mbi_init(dev_info_t *dip, gicv3_conf_t *gc)
 	}
 
 	/*
-	 * Initialize per-device state tracking.
+	 * Build the complete allocator before publishing the reservation.
+	 * All failure paths below destroy the partially initialized state.
+	 */
+	base0 = (uint32_t)mbi_ranges[0];
+	count0 = (uint32_t)mbi_ranges[1];
+	gc->gc_mbi_spi_arena = vmem_create("gicv3_mbi_spi",
+	    (void *)(uintptr_t)base0, count0, 1,
+	    NULL, NULL, NULL, 0, VM_SLEEP);
+	if (gc->gc_mbi_spi_arena == NULL)
+		goto mbi_fail_arena;
+
+	for (uint_t i = 1; i < npairs; i++) {
+		uint32_t base = (uint32_t)mbi_ranges[i * 2];
+		uint32_t count = (uint32_t)mbi_ranges[i * 2 + 1];
+
+		if (vmem_add(gc->gc_mbi_spi_arena,
+		    (void *)(uintptr_t)base, count, VM_SLEEP) != 0)
+			goto mbi_fail_arena;
+	}
+
+	gc->gc_mbi_total_spis = total_spis;
+
+	/*
+	 * Create per-device state only after the address ranges have been
+	 * validated and the arena is complete.
 	 */
 	mutex_init(&gc->gc_mbi_dev_lock, NULL, MUTEX_DRIVER, NULL);
 	list_create(&gc->gc_mbi_devs, sizeof (gicv3_mbi_dev_state_t),
 	    offsetof(gicv3_mbi_dev_state_t, mds_node));
 
 	/*
-	 * Create the vmem arena.  First range uses vmem_create,
-	 * subsequent ranges use vmem_add.
+	 * Publish all MBI exclusions as one checked batch.
 	 */
-	base0 = (uint32_t)mbi_ranges[0];
-	count0 = (uint32_t)mbi_ranges[1];
+	{
+		gic_msi_range_t *ranges = kmem_alloc(
+		    npairs * sizeof (*ranges), KM_SLEEP);
+		gic_msi_reservation_t reservation = NULL;
 
-	gc->gc_mbi_spi_arena = vmem_create("gicv3_mbi_spi",
-	    (void *)(uintptr_t)base0, count0, 1,
-	    NULL, NULL, NULL, 0, VM_SLEEP);
-
-	for (uint_t i = 1; i < npairs; i++) {
-		uint32_t base = (uint32_t)mbi_ranges[i * 2];
-		uint32_t count = (uint32_t)mbi_ranges[i * 2 + 1];
-
-		(void) vmem_add(gc->gc_mbi_spi_arena,
-		    (void *)(uintptr_t)base, count, VM_SLEEP);
+		for (uint_t i = 0; i < npairs; i++) {
+			ranges[i].gmr_base = (uint32_t)mbi_ranges[i * 2];
+			ranges[i].gmr_count = (uint32_t)mbi_ranges[i * 2 + 1];
+		}
+		if (gicv3_reserve_msi_ranges(gc, ranges, npairs,
+		    &reservation) != DDI_SUCCESS) {
+			kmem_free(ranges, npairs * sizeof (*ranges));
+			goto mbi_fail_state;
+		}
+		gc->gc_mbi_reservation = reservation;
+		kmem_free(ranges, npairs * sizeof (*ranges));
 	}
-
-	gc->gc_mbi_total_spis = total_spis;
-
-	/*
-	 * Create the IRM pool.
-	 */
+	/* Create the IRM pool; failure remains optional as before. */
 	params.iparams_total = total_spis;
 	if (ndi_irm_create(dip, &params, &gc->gc_mbi_irm_pool) != NDI_SUCCESS) {
 		dev_err(dip, CE_WARN, "MBI: failed to create IRM pool");
 		gc->gc_mbi_irm_pool = NULL;
 	}
-
-	/*
-	 * Register each range with gc_msi_ranges so the FIXED path's
-	 * GETTARGET/SETTARGET correctly rejects MBI-owned SPIs.
-	 */
-	for (uint_t i = 0; i < npairs; i++) {
-		uint32_t base = (uint32_t)mbi_ranges[i * 2];
-		uint32_t count = (uint32_t)mbi_ranges[i * 2 + 1];
-
-		gicv3_register_msi_range(dip, base, count);
-	}
-
 	gc->gc_mbi_enabled = B_TRUE;
 
 	dev_err(dip, CE_CONT,
@@ -978,6 +984,17 @@ gicv3_mbi_init(dev_info_t *dip, gicv3_conf_t *gc)
 
 	ddi_prop_free(mbi_ranges);
 	return (B_TRUE);
+
+mbi_fail_state:
+	list_destroy(&gc->gc_mbi_devs);
+	mutex_destroy(&gc->gc_mbi_dev_lock);
+mbi_fail_arena:
+	if (gc->gc_mbi_spi_arena != NULL) {
+		vmem_destroy(gc->gc_mbi_spi_arena);
+		gc->gc_mbi_spi_arena = NULL;
+	}
+	ddi_prop_free(mbi_ranges);
+	return (B_FALSE);
 }
 
 /*
@@ -2366,16 +2383,25 @@ gicthree_v2m_set_target_spi(void *ctx, uint32_t intid, processorid_t cpu)
 	gicv3_set_target_spi((dev_info_t *)ctx, intid, cpu);
 }
 
-static void
-gicthree_v2m_register_msi_range(void *ctx, uint32_t base, uint32_t count)
+static int
+gicthree_v2m_reserve_msi_ranges(void *ctx,
+    const gic_msi_range_t *ranges, size_t nranges,
+    gic_msi_reservation_t *reservationp)
 {
-	gicv3_register_msi_range((dev_info_t *)ctx, base, count);
+	gicv3_conf_t *gc = ddi_get_soft_state(gicv3_soft_state,
+	    ddi_get_instance((dev_info_t *)ctx));
+	VERIFY3P(gc, !=, NULL);
+	return (gicv3_reserve_msi_ranges(gc, ranges, nranges, reservationp));
 }
 
-static void
-gicthree_v2m_unregister_msi_range(void *ctx, uint32_t base, uint32_t count)
+static int
+gicthree_v2m_release_msi_ranges(void *ctx,
+    gic_msi_reservation_t reservation)
 {
-	gicv3_unregister_msi_range((dev_info_t *)ctx, base, count);
+	gicv3_conf_t *gc = ddi_get_soft_state(gicv3_soft_state,
+	    ddi_get_instance((dev_info_t *)ctx));
+	VERIFY3P(gc, !=, NULL);
+	return (gicv3_release_msi_ranges(gc, reservation));
 }
 
 static gicv2m_parent_ops_t gicthree_v2m_ops = {
@@ -2383,8 +2409,8 @@ static gicv2m_parent_ops_t gicthree_v2m_ops = {
 	.gpo_irq_ispending = gicthree_v2m_irq_ispending,
 	.gpo_get_target_spi = gicthree_v2m_get_target_spi,
 	.gpo_set_target_spi = gicthree_v2m_set_target_spi,
-	.gpo_register_msi_range = gicthree_v2m_register_msi_range,
-	.gpo_unregister_msi_range = gicthree_v2m_unregister_msi_range,
+	.gpo_reserve_msi_ranges = gicthree_v2m_reserve_msi_ranges,
+	.gpo_release_msi_ranges = gicthree_v2m_release_msi_ranges,
 };
 
 /*
@@ -2547,8 +2573,13 @@ gicv3_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	mutex_init(&gc->gc_msi_lock, NULL, MUTEX_DRIVER, NULL);
 	list_create(&gc->gc_msi_ranges, sizeof (gicv3_msi_range_t),
 	    offsetof(gicv3_msi_range_t, mr_node));
+	list_create(&gc->gc_msi_reservations, sizeof (gicv3_msi_reservation_t),
+	    offsetof(gicv3_msi_reservation_t, mres_node));
 
 	if ((ret = gicv3_init(dip, gc)) != DDI_SUCCESS) {
+		list_destroy(&gc->gc_msi_reservations);
+		list_destroy(&gc->gc_msi_ranges);
+		mutex_destroy(&gc->gc_msi_lock);
 		if (gc->gc_num_redist && gc->gc_redist)
 			kmem_free(gc->gc_redist,
 			    sizeof (gicv3_redistributor_t) * gc->gc_num_redist);
@@ -2635,76 +2666,148 @@ gicv3_bus_ctl(dev_info_t *dip, dev_info_t *rdip, ddi_ctl_enum_t ctlop,
 	return (ret);
 }
 
-/*
- * Check whether an INTID falls within a registered MSI SPI range.
- * Caller must hold gc_msi_lock.
- */
+/* Caller must hold gc_msi_lock. */
 static boolean_t
 gicv3_is_msi_spi(gicv3_conf_t *gc, uint32_t intid)
 {
 	gicv3_msi_range_t *mr;
 
 	ASSERT(MUTEX_HELD(&gc->gc_msi_lock));
-
 	for (mr = list_head(&gc->gc_msi_ranges); mr != NULL;
 	    mr = list_next(&gc->gc_msi_ranges, mr)) {
-		if (intid >= mr->mr_base &&
-		    intid < mr->mr_base + mr->mr_count) {
+		uint64_t end = (uint64_t)mr->mr_base + mr->mr_count;
+		if (intid >= mr->mr_base && (uint64_t)intid < end)
 			return (B_TRUE);
-		}
 	}
-
 	return (B_FALSE);
 }
 
-/*
- * Register an MSI SPI range owned by a child driver (v2m).
- * Called from child attach.
- */
-void
-gicv3_register_msi_range(dev_info_t *gic_dip, uint32_t base, uint32_t count)
+static int
+gicv3_reserve_msi_ranges(void *ctx,
+    const gic_msi_range_t *ranges, size_t nranges,
+    gic_msi_reservation_t *reservationp)
 {
-	gicv3_conf_t *gc = ddi_get_soft_state(gicv3_soft_state,
-	    ddi_get_instance(gic_dip));
+	gicv3_conf_t *gc = ctx;
+	gicv3_msi_reservation_t *res;
 	gicv3_msi_range_t *mr;
 
-	VERIFY3P(gc, !=, NULL);
+	if (gc == NULL || ranges == NULL || nranges == 0 ||
+	    reservationp == NULL || nranges > SIZE_MAX / sizeof (*ranges))
+		return (DDI_EINVAL);
+	*reservationp = NULL;
 
-	mr = kmem_alloc(sizeof (*mr), KM_SLEEP);
-	mr->mr_base = base;
-	mr->mr_count = count;
+	res = kmem_zalloc(sizeof (*res), KM_SLEEP);
+	res->mres_ranges = kmem_alloc(nranges * sizeof (*ranges), KM_SLEEP);
+	bcopy(ranges, res->mres_ranges, nranges * sizeof (*ranges));
+	res->mres_nranges = nranges;
+	list_create(&res->mres_nodes, sizeof (gicv3_msi_range_t),
+	    offsetof(gicv3_msi_range_t, mr_node));
 
-	mutex_enter(&gc->gc_msi_lock);
-	list_insert_tail(&gc->gc_msi_ranges, mr);
-	mutex_exit(&gc->gc_msi_lock);
-}
-
-/*
- * Unregister an MSI SPI range.  Called from child detach.
- */
-void
-gicv3_unregister_msi_range(dev_info_t *gic_dip, uint32_t base, uint32_t count)
-{
-	gicv3_conf_t *gc = ddi_get_soft_state(gicv3_soft_state,
-	    ddi_get_instance(gic_dip));
-	gicv3_msi_range_t *mr;
-
-	VERIFY3P(gc, !=, NULL);
-
-	mutex_enter(&gc->gc_msi_lock);
-	for (mr = list_head(&gc->gc_msi_ranges); mr != NULL;
-	    mr = list_next(&gc->gc_msi_ranges, mr)) {
-		if (mr->mr_base == base && mr->mr_count == count) {
-			list_remove(&gc->gc_msi_ranges, mr);
-			mutex_exit(&gc->gc_msi_lock);
-			kmem_free(mr, sizeof (*mr));
-			return;
+	for (size_t i = 0; i < nranges; i++) {
+		uint64_t end = (uint64_t)res->mres_ranges[i].gmr_base +
+		    (uint64_t)res->mres_ranges[i].gmr_count;
+		if (res->mres_ranges[i].gmr_count == 0 ||
+		    res->mres_ranges[i].gmr_base < GIC_INTID_SPI_MIN ||
+		    end > MIN((uint64_t)gc->gc_maxsources,
+	    (uint64_t)GIC_INTID_SPI_MAX + 1))
+			goto invalid;
+		for (size_t j = 0; j < i; j++) {
+			uint64_t other_end = (uint64_t)res->mres_ranges[j].gmr_base +
+			    res->mres_ranges[j].gmr_count;
+			if ((uint64_t)res->mres_ranges[i].gmr_base < other_end &&
+			    (uint64_t)res->mres_ranges[j].gmr_base < end)
+				goto invalid;
 		}
 	}
+
+	for (size_t i = 0; i < nranges; i++) {
+		mr = kmem_zalloc(sizeof (*mr), KM_SLEEP);
+		mr->mr_base = res->mres_ranges[i].gmr_base;
+		mr->mr_count = res->mres_ranges[i].gmr_count;
+		mr->mr_owner = res;
+		list_insert_tail(&res->mres_nodes, mr);
+	}
+
+	mutex_enter(&gc->gc_msi_lock);
+	for (size_t i = 0; i < nranges; i++) {
+		uint64_t end = (uint64_t)res->mres_ranges[i].gmr_base +
+		    res->mres_ranges[i].gmr_count;
+		for (mr = list_head(&gc->gc_msi_ranges); mr != NULL;
+		    mr = list_next(&gc->gc_msi_ranges, mr)) {
+			uint64_t other_end = (uint64_t)mr->mr_base + mr->mr_count;
+			if ((uint64_t)res->mres_ranges[i].gmr_base < other_end &&
+			    (uint64_t)mr->mr_base < end) {
+				mutex_exit(&gc->gc_msi_lock);
+				goto conflict;
+			}
+		}
+	}
+	for (mr = list_head(&res->mres_nodes); mr != NULL; ) {
+		gicv3_msi_range_t *next = list_next(&res->mres_nodes, mr);
+		list_remove(&res->mres_nodes, mr);
+		list_insert_tail(&gc->gc_msi_ranges, mr);
+		mr = next;
+	}
+	list_insert_tail(&gc->gc_msi_reservations, res);
 	mutex_exit(&gc->gc_msi_lock);
-	panic("gicv3_unregister_msi_range: range %u+%u not found", base,
-	    count);
+	*reservationp = (gic_msi_reservation_t)res;
+	return (DDI_SUCCESS);
+
+invalid:
+	while ((mr = list_remove_head(&res->mres_nodes)) != NULL)
+		kmem_free(mr, sizeof (*mr));
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, nranges * sizeof (*ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_EINVAL);
+
+conflict:
+	while ((mr = list_remove_head(&res->mres_nodes)) != NULL)
+		kmem_free(mr, sizeof (*mr));
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, nranges * sizeof (*ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_FAILURE);
 }
+
+static int
+gicv3_release_msi_ranges(void *ctx,
+    gic_msi_reservation_t reservation)
+{
+	gicv3_conf_t *gc = ctx;
+	gicv3_msi_reservation_t *res =
+	    (gicv3_msi_reservation_t *)reservation;
+	gicv3_msi_reservation_t *scan;
+	gicv3_msi_range_t *mr;
+
+	if (gc == NULL || res == NULL)
+		return (DDI_EINVAL);
+	mutex_enter(&gc->gc_msi_lock);
+	for (scan = list_head(&gc->gc_msi_reservations); scan != NULL;
+	    scan = list_next(&gc->gc_msi_reservations, scan)) {
+		if (scan == res)
+			break;
+	}
+	if (scan == NULL) {
+		mutex_exit(&gc->gc_msi_lock);
+		return (DDI_EINVAL);
+	}
+	list_remove(&gc->gc_msi_reservations, res);
+	for (mr = list_head(&gc->gc_msi_ranges); mr != NULL; ) {
+		gicv3_msi_range_t *next = list_next(&gc->gc_msi_ranges, mr);
+		if (mr->mr_owner == res) {
+			list_remove(&gc->gc_msi_ranges, mr);
+			kmem_free(mr, sizeof (*mr));
+		}
+		mr = next;
+	}
+	mutex_exit(&gc->gc_msi_lock);
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, res->mres_nranges * sizeof (*res->mres_ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_SUCCESS);
+}
+
 
 /*
  * Return the CPU targeted by GICD_IROUTERn for an SPI.

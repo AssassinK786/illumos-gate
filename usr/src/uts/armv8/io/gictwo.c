@@ -76,6 +76,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/int_limits.h>
 #include <sys/stddef.h>
 #include <sys/syspic.h>
 #include <sys/syspic_impl.h>
@@ -89,16 +90,27 @@
 #include <sys/list.h>
 #include <sys/mach_intr.h>
 #include <sys/gic_ops.h>
+#include <sys/sysmacros.h>
 
 /*
- * MSI SPI range - registered by child MSI controllers (v2m) so the
- * parent can reject direct GETTARGET/SETTARGET for those INTIDs.
+ * MSI INTID reservations.  Tokens are the address of a parent-owned
+ * record.  All intervals are half-open and published as one batch while
+ * holding gc_msi_lock.
  */
 typedef struct gicv2_msi_range {
 	list_node_t	mr_node;
-	uint32_t	mr_base;	/* first SPI in range */
-	uint32_t	mr_count;	/* number of SPIs */
+	uint32_t	mr_base;
+	uint32_t	mr_count;
+	struct gicv2_msi_reservation *mr_owner;
 } gicv2_msi_range_t;
+
+typedef struct gicv2_msi_reservation {
+	list_node_t	mres_node;
+	gic_msi_range_t *mres_ranges;
+	size_t		mres_nranges;
+	list_t		mres_nodes;
+} gicv2_msi_reservation_t;
+
 
 typedef struct {
 	/* Base address and access handle for the CPU interface */
@@ -153,6 +165,7 @@ typedef struct {
 	 */
 	kmutex_t		gc_msi_lock;
 	list_t			gc_msi_ranges;
+	list_t			gc_msi_reservations;
 } gicv2_conf_t;
 
 #define	TO_CONF(__c)		((gicv2_conf_t *)(__c))
@@ -468,76 +481,151 @@ gicv2_irq_ispending(dev_info_t *gic_dip, uint32_t irq)
 	return ((val & GICD_IPENDR_REGBIT(irq)) != 0);
 }
 
-/*
- * Check whether an INTID falls within a registered MSI SPI range.
- * Caller must hold gc_msi_lock.
- */
+/* Caller must hold gc_msi_lock. */
 static boolean_t
 gicv2_is_msi_spi(gicv2_conf_t *sc, uint32_t intid)
 {
 	gicv2_msi_range_t *mr;
 
 	ASSERT(MUTEX_HELD(&sc->gc_msi_lock));
-
 	for (mr = list_head(&sc->gc_msi_ranges); mr != NULL;
 	    mr = list_next(&sc->gc_msi_ranges, mr)) {
-		if (intid >= mr->mr_base &&
-		    intid < mr->mr_base + mr->mr_count) {
+		uint64_t end = (uint64_t)mr->mr_base + mr->mr_count;
+		if (intid >= mr->mr_base && (uint64_t)intid < end)
 			return (B_TRUE);
-		}
 	}
-
 	return (B_FALSE);
 }
 
-/*
- * Register an MSI SPI range owned by a child driver (v2m).
- * Called from child attach.
- */
-void
-gicv2_register_msi_range(dev_info_t *gic_dip, uint32_t base, uint32_t count)
+static int
+gicv2_reserve_msi_ranges(void *ctx,
+    const gic_msi_range_t *ranges, size_t nranges,
+    gic_msi_reservation_t *reservationp)
 {
-	gicv2_conf_t *sc = ddi_get_soft_state(gicv2_soft_state,
-	    ddi_get_instance(gic_dip));
+	gicv2_conf_t *gc = ctx;
+	gicv2_msi_reservation_t *res;
 	gicv2_msi_range_t *mr;
 
-	VERIFY3P(sc, !=, NULL);
+	if (gc == NULL || ranges == NULL || nranges == 0 ||
+	    reservationp == NULL || nranges > SIZE_MAX / sizeof (*ranges))
+		return (DDI_EINVAL);
+	*reservationp = NULL;
 
-	mr = kmem_alloc(sizeof (*mr), KM_SLEEP);
-	mr->mr_base = base;
-	mr->mr_count = count;
+	res = kmem_zalloc(sizeof (*res), KM_SLEEP);
+	res->mres_ranges = kmem_alloc(nranges * sizeof (*ranges), KM_SLEEP);
+	bcopy(ranges, res->mres_ranges, nranges * sizeof (*ranges));
+	res->mres_nranges = nranges;
+	list_create(&res->mres_nodes, sizeof (gicv2_msi_range_t),
+	    offsetof(gicv2_msi_range_t, mr_node));
 
-	mutex_enter(&sc->gc_msi_lock);
-	list_insert_tail(&sc->gc_msi_ranges, mr);
-	mutex_exit(&sc->gc_msi_lock);
-}
-
-/*
- * Unregister an MSI SPI range.  Called from child detach.
- */
-void
-gicv2_unregister_msi_range(dev_info_t *gic_dip, uint32_t base, uint32_t count)
-{
-	gicv2_conf_t *sc = ddi_get_soft_state(gicv2_soft_state,
-	    ddi_get_instance(gic_dip));
-	gicv2_msi_range_t *mr;
-
-	VERIFY3P(sc, !=, NULL);
-
-	mutex_enter(&sc->gc_msi_lock);
-	for (mr = list_head(&sc->gc_msi_ranges); mr != NULL;
-	    mr = list_next(&sc->gc_msi_ranges, mr)) {
-		if (mr->mr_base == base && mr->mr_count == count) {
-			list_remove(&sc->gc_msi_ranges, mr);
-			mutex_exit(&sc->gc_msi_lock);
-			kmem_free(mr, sizeof (*mr));
-			return;
+	for (size_t i = 0; i < nranges; i++) {
+		uint64_t end = (uint64_t)res->mres_ranges[i].gmr_base +
+		    (uint64_t)res->mres_ranges[i].gmr_count;
+		if (res->mres_ranges[i].gmr_count == 0 ||
+		    res->mres_ranges[i].gmr_base < GIC_INTID_SPI_MIN ||
+		    end > (uint64_t)GIC_INTID_SPI_MAX + 1)
+			goto invalid;
+		for (size_t j = 0; j < i; j++) {
+			uint64_t other_end = (uint64_t)res->mres_ranges[j].gmr_base +
+			    res->mres_ranges[j].gmr_count;
+			if ((uint64_t)res->mres_ranges[i].gmr_base < other_end &&
+			    (uint64_t)res->mres_ranges[j].gmr_base < end)
+				goto invalid;
 		}
 	}
-	mutex_exit(&sc->gc_msi_lock);
-	panic("gicv2_unregister_msi_range: range %u+%u not found", base,
-	    count);
+
+	for (size_t i = 0; i < nranges; i++) {
+		mr = kmem_zalloc(sizeof (*mr), KM_SLEEP);
+		mr->mr_base = res->mres_ranges[i].gmr_base;
+		mr->mr_count = res->mres_ranges[i].gmr_count;
+		mr->mr_owner = res;
+		list_insert_tail(&res->mres_nodes, mr);
+	}
+
+	mutex_enter(&gc->gc_msi_lock);
+	for (size_t i = 0; i < nranges; i++) {
+		uint64_t end = (uint64_t)res->mres_ranges[i].gmr_base +
+		    res->mres_ranges[i].gmr_count;
+		for (mr = list_head(&gc->gc_msi_ranges); mr != NULL;
+		    mr = list_next(&gc->gc_msi_ranges, mr)) {
+			uint64_t other_end = (uint64_t)mr->mr_base + mr->mr_count;
+			if ((uint64_t)res->mres_ranges[i].gmr_base < other_end &&
+			    (uint64_t)mr->mr_base < end) {
+				mutex_exit(&gc->gc_msi_lock);
+				goto conflict;
+			}
+		}
+	}
+	/*
+	 * All range records are preallocated before taking gc_msi_lock, so
+	 * publication performs no allocation or sleep while holding the lock.
+	 */
+	for (mr = list_head(&res->mres_nodes); mr != NULL; ) {
+		gicv2_msi_range_t *next = list_next(&res->mres_nodes, mr);
+		list_remove(&res->mres_nodes, mr);
+		list_insert_tail(&gc->gc_msi_ranges, mr);
+		mr = next;
+	}
+	list_insert_tail(&gc->gc_msi_reservations, res);
+	mutex_exit(&gc->gc_msi_lock);
+	*reservationp = (gic_msi_reservation_t)res;
+	return (DDI_SUCCESS);
+
+invalid:
+	while ((mr = list_remove_head(&res->mres_nodes)) != NULL)
+		kmem_free(mr, sizeof (*mr));
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, nranges * sizeof (*ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_EINVAL);
+
+conflict:
+	while ((mr = list_remove_head(&res->mres_nodes)) != NULL)
+		kmem_free(mr, sizeof (*mr));
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, nranges * sizeof (*ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_FAILURE);
 }
+
+static int
+gicv2_release_msi_ranges(void *ctx,
+    gic_msi_reservation_t reservation)
+{
+	gicv2_conf_t *gc = ctx;
+	gicv2_msi_reservation_t *res =
+	    (gicv2_msi_reservation_t *)reservation;
+	gicv2_msi_reservation_t *scan;
+	gicv2_msi_range_t *mr;
+
+	if (gc == NULL || res == NULL)
+		return (DDI_EINVAL);
+	mutex_enter(&gc->gc_msi_lock);
+	for (scan = list_head(&gc->gc_msi_reservations); scan != NULL;
+	    scan = list_next(&gc->gc_msi_reservations, scan)) {
+		if (scan == res)
+			break;
+	}
+	if (scan == NULL) {
+		mutex_exit(&gc->gc_msi_lock);
+		return (DDI_EINVAL);
+	}
+	list_remove(&gc->gc_msi_reservations, res);
+	for (mr = list_head(&gc->gc_msi_ranges); mr != NULL; ) {
+		gicv2_msi_range_t *next = list_next(&gc->gc_msi_ranges, mr);
+		if (mr->mr_owner == res) {
+			list_remove(&gc->gc_msi_ranges, mr);
+			kmem_free(mr, sizeof (*mr));
+		}
+		mr = next;
+	}
+	mutex_exit(&gc->gc_msi_lock);
+	list_destroy(&res->mres_nodes);
+	kmem_free(res->mres_ranges, res->mres_nranges * sizeof (*res->mres_ranges));
+	kmem_free(res, sizeof (*res));
+	return (DDI_SUCCESS);
+}
+
 
 /*
  * Return the CPU targeted by GICD_ITARGETSRn for an SPI.
@@ -1106,16 +1194,25 @@ gictwo_v2m_set_target_spi(void *ctx, uint32_t intid, processorid_t cpu)
 	gicv2_set_target_spi((dev_info_t *)ctx, intid, cpu);
 }
 
-static void
-gictwo_v2m_register_msi_range(void *ctx, uint32_t base, uint32_t count)
+static int
+gictwo_v2m_reserve_msi_ranges(void *ctx,
+    const gic_msi_range_t *ranges, size_t nranges,
+    gic_msi_reservation_t *reservationp)
 {
-	gicv2_register_msi_range((dev_info_t *)ctx, base, count);
+	gicv2_conf_t *gc = ddi_get_soft_state(gicv2_soft_state,
+	    ddi_get_instance((dev_info_t *)ctx));
+	VERIFY3P(gc, !=, NULL);
+	return (gicv2_reserve_msi_ranges(gc, ranges, nranges, reservationp));
 }
 
-static void
-gictwo_v2m_unregister_msi_range(void *ctx, uint32_t base, uint32_t count)
+static int
+gictwo_v2m_release_msi_ranges(void *ctx,
+    gic_msi_reservation_t reservation)
 {
-	gicv2_unregister_msi_range((dev_info_t *)ctx, base, count);
+	gicv2_conf_t *gc = ddi_get_soft_state(gicv2_soft_state,
+	    ddi_get_instance((dev_info_t *)ctx));
+	VERIFY3P(gc, !=, NULL);
+	return (gicv2_release_msi_ranges(gc, reservation));
 }
 
 static gicv2m_parent_ops_t gictwo_v2m_ops = {
@@ -1123,8 +1220,8 @@ static gicv2m_parent_ops_t gictwo_v2m_ops = {
 	.gpo_irq_ispending = gictwo_v2m_irq_ispending,
 	.gpo_get_target_spi = gictwo_v2m_get_target_spi,
 	.gpo_set_target_spi = gictwo_v2m_set_target_spi,
-	.gpo_register_msi_range = gictwo_v2m_register_msi_range,
-	.gpo_unregister_msi_range = gictwo_v2m_unregister_msi_range,
+	.gpo_reserve_msi_ranges = gictwo_v2m_reserve_msi_ranges,
+	.gpo_release_msi_ranges = gictwo_v2m_release_msi_ranges,
 };
 
 static gic_child_ops_t gictwo_child_ops = {
@@ -1194,8 +1291,13 @@ gicv2_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	mutex_init(&xconf->gc_msi_lock, NULL, MUTEX_DRIVER, NULL);
 	list_create(&xconf->gc_msi_ranges, sizeof (gicv2_msi_range_t),
 	    offsetof(gicv2_msi_range_t, mr_node));
+	list_create(&xconf->gc_msi_reservations, sizeof (gicv2_msi_reservation_t),
+	    offsetof(gicv2_msi_reservation_t, mres_node));
 	if ((ret = gicv2_init(xconf)) != DDI_SUCCESS) {
 		GICV2_GICD_UNLOCK(xconf);
+		list_destroy(&xconf->gc_msi_reservations);
+		list_destroy(&xconf->gc_msi_ranges);
+		mutex_destroy(&xconf->gc_msi_lock);
 		ddi_regs_map_free(&xconf->gc_gicc_regh);
 		ddi_regs_map_free(&xconf->gc_gicd_regh);
 		ddi_soft_state_free(gicv2_soft_state, instance);

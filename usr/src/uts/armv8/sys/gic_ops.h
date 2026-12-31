@@ -58,6 +58,15 @@ extern "C" {
  * Both gictwo and gicthree provide these; the context pointer
  * passed to each function is the opaque value from gco_ctx.
  */
+/* A half-open interval of architected GIC INTIDs reserved by an MSI child. */
+typedef struct gic_msi_range {
+	uint32_t	gmr_base;	/* first architected INTID */
+	uint32_t	gmr_count;	/* number of consecutive INTIDs */
+} gic_msi_range_t;
+
+/* Opaque, parent-owned reservation identity; never dereference in a child. */
+typedef struct gic_msi_reservation *gic_msi_reservation_t;
+
 typedef struct gicv2m_parent_ops {
 	void (*gpo_configure_irq)(void *ctx, uint32_t intid,
 	    boolean_t is_edge);
@@ -65,10 +74,11 @@ typedef struct gicv2m_parent_ops {
 	processorid_t (*gpo_get_target_spi)(void *ctx, uint32_t intid);
 	void (*gpo_set_target_spi)(void *ctx, uint32_t intid,
 	    processorid_t cpu);
-	void (*gpo_register_msi_range)(void *ctx, uint32_t base,
-	    uint32_t count);
-	void (*gpo_unregister_msi_range)(void *ctx, uint32_t base,
-	    uint32_t count);
+	int (*gpo_reserve_msi_ranges)(void *ctx,
+	    const gic_msi_range_t *ranges, size_t nranges,
+	    gic_msi_reservation_t *reservationp);
+	int (*gpo_release_msi_ranges)(void *ctx,
+	    gic_msi_reservation_t reservation);
 } gicv2m_parent_ops_t;
 
 /*
